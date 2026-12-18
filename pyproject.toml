@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "liveagent"
+version = "0.1.0"
+description = "Lightweight, local-first Windows desktop AI agent."
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.10,<3.0",
+    "mss>=10.1.0,<11.0",
+    "Pillow>=11.0.0,<14.0",
+    "httpx>=0.28.0,<1.0",
+    "playwright>=1.50.0,<2.0",
+    "pywinauto>=0.6.9,<0.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+liveagent = "liveagent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-v"

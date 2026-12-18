@@ -1,0 +1,43 @@
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Local secrets & environment overrides
+.env
+.env.*
+*.key
+*.pem
+
+# Runtime artifacts, logs & local captures
+*.log
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+
+# Local browser profiles / model stores if placed inside repo
+LiveAgentChromeProfile/
+OllamaModels/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
