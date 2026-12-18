@@ -32,6 +32,18 @@ _ENV_FIELD_MAP: dict[str, str] = {
     "LIVEAGENT_BROWSER_CHANNEL": "browser_channel",
     "LIVEAGENT_UIA_BACKEND": "uia_backend",
     "LIVEAGENT_UIA_MAX_ELEMENTS": "uia_max_elements",
+    "LIVEAGENT_CLOUD_ESCALATION_ENABLED": "cloud_escalation_enabled",
+    "LIVEAGENT_GEMINI_MODEL": "gemini_model",
+    "LIVEAGENT_GEMINI_HEAVY_MODEL": "gemini_heavy_model",
+    "LIVEAGENT_GEMINI_TIMEOUT_SECONDS": "gemini_timeout_seconds",
+    "LIVEAGENT_GEMINI_MAX_RETRIES": "gemini_max_retries",
+    "LIVEAGENT_GEMINI_THINKING_LEVEL": "gemini_thinking_level",
+    "LIVEAGENT_GEMINI_DAILY_LIMIT": "gemini_daily_limit",
+    "LIVEAGENT_GEMINI_MAX_IMAGE_DIMENSION": "gemini_max_image_dimension",
+    "LIVEAGENT_DECISION_ROUTER_ENABLED": "decision_router_enabled",
+    "LIVEAGENT_DECISION_ROUTER_MODEL": "decision_router_model",
+    "LIVEAGENT_DECISION_ROUTER_CONFIDENCE_THRESHOLD": "decision_router_confidence_threshold",
+    "LIVEAGENT_DECISION_ROUTER_TIMEOUT_SECONDS": "decision_router_timeout_seconds",
 }
 
 
@@ -61,6 +73,20 @@ class AppSettings(BaseModel):
     uia_backend: Literal["uia", "win32"] = "uia"
     uia_max_elements: int = Field(default=100, ge=10, le=500)
 
+    cloud_escalation_enabled: bool = False
+    gemini_model: str = "gemini-3-flash-preview"
+    gemini_heavy_model: str = "gemini-4-hydrogen"
+    gemini_timeout_seconds: float = Field(default=20.0, gt=0.0, le=120.0)
+    gemini_max_retries: int = Field(default=1, ge=0, le=3)
+    gemini_thinking_level: Literal["LOW", "MEDIUM", "HIGH"] = "LOW"
+    gemini_daily_limit: int = Field(default=20, ge=1, le=1000)
+    gemini_max_image_dimension: int = Field(default=768, ge=256, le=1280)
+
+    decision_router_enabled: bool = False
+    decision_router_model: str = "d1-omni"
+    decision_router_confidence_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    decision_router_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
+
     @field_validator("browser_cdp_url")
     @classmethod
     def _validate_cdp_url(cls, value: str | None) -> str | None:
@@ -83,13 +109,27 @@ class AppSettings(BaseModel):
             raise ValueError("ollama_base_url must be a valid HTTP/HTTPS URL with a host")
         return cleaned
 
-    @field_validator("ollama_model", "ollama_keep_alive", "emergency_stop_hotkey")
+    @field_validator(
+        "ollama_model",
+        "ollama_keep_alive",
+        "emergency_stop_hotkey",
+        "gemini_model",
+        "gemini_heavy_model",
+        "decision_router_model",
+    )
     @classmethod
     def _validate_non_empty(cls, value: str) -> str:
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("Setting value must not be empty")
         return cleaned
+
+    @field_validator("gemini_thinking_level", mode="before")
+    @classmethod
+    def _normalize_thinking_level(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
 
     @field_validator("log_level", mode="before")
     @classmethod

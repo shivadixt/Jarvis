@@ -11,11 +11,15 @@ from liveagent.actions.router import UnifiedBackendRouter
 from liveagent.actions.validator import ActionValidator
 from liveagent.actions.win32_input import Win32InputDriver
 from liveagent.browser.playwright_backend import PlaywrightBrowserBackend
+from liveagent.cloud.escalation import EscalationPolicy
+from liveagent.cloud.gemini_adapter import GeminiCloudAdapter, is_api_key_configured
 from liveagent.config import AppSettings, configure_logging
 from liveagent.core.agent import AgentStepOutcome, DesktopAgent
 from liveagent.core.telemetry import get_gpu_memory_mb, get_process_memory_mb
+from liveagent.core.workflow import DesktopWorkflowRunner, WorkflowResult
 from liveagent.interfaces.backend import ControlSnapshot
 from liveagent.reflex.matcher import ReflexMatcher
+from liveagent.router.systemone_client import SystemOneClient
 from liveagent.safety.confirmation import ConsoleConfirmationProvider
 from liveagent.safety.kill_switch import KillSwitch
 from liveagent.safety.policy import SafetyPolicyEngine
@@ -75,6 +79,26 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable Playwright/UIA structured backends and use pixel fallback only.",
     )
+    parser.add_argument(
+        "--allow-cloud",
+        action="store_true",
+        help="Opt in to optional Gemini Free-Tier escalation (disables Local-Only for this run).",
+    )
+    parser.add_argument(
+        "--cloud-model",
+        default=None,
+        help="Override Gemini model ID (default: gemini-3-flash-preview).",
+    )
+    parser.add_argument(
+        "--cloud-status",
+        action="store_true",
+        help="Display Gemini escalation status and daily quota (never prints API key), then exit.",
+    )
+    parser.add_argument(
+        "--router-status",
+        action="store_true",
+        help="Display optional Layer 4 System One decision router status, then exit.",
+    )
     return parser
 
 
@@ -88,6 +112,10 @@ def _print_status(settings: AppSettings, vision: OllamaVisionAdapter) -> None:
     print(f"Kill hotkey   : {settings.emergency_stop_hotkey}")
     print(f"Structured    : {settings.structured_controls_enabled} (uia={settings.uia_backend})")
     print(f"Browser CDP   : {settings.browser_cdp_url or 'not configured'} (channel={settings.browser_channel})")
+    print(
+        f"Cloud mode    : {'enabled' if (settings.cloud_escalation_enabled and not settings.local_only) else 'disabled (local-only)'} "
+        f"| Gemini key set: {is_api_key_configured()}"
+    )
     print(f"Process RAM   : {ram:.2f} MiB")
     if gpu:
         print(f"GPU VRAM      : {gpu[0]} / {gpu[1]} MiB")
@@ -118,6 +146,41 @@ def _print_controls(snapshots: list[ControlSnapshot]) -> None:
             print(f"  ... ({len(snap.elements) - 30} more)")
 
 
+def _print_cloud_status(cloud: GeminiCloudAdapter) -> None:
+    st = cloud.status()
+    print(f"Local-only    : {st.local_only}")
+    print(f"Cloud enabled : {st.cloud_enabled}")
+    print(f"API key set   : {st.api_key_configured}")
+    print(f"Default model : {st.default_model}")
+    print(f"Heavy model   : {st.heavy_model}")
+    print(f"Thinking      : {st.thinking_level}")
+    print(f"Daily usage   : {st.daily_used} / {st.daily_limit}")
+
+
+def _print_router_status(settings: AppSettings) -> None:
+    with SystemOneClient(settings) as client:
+        reachable, installed, err = client.is_model_installed()
+    print(f"Router enabled: {settings.decision_router_enabled}")
+    print(f"Router model  : {settings.decision_router_model}")
+    print(f"Threshold     : {settings.decision_router_confidence_threshold}")
+    print(f"Ollama server : {'reachable' if reachable else 'not reachable'}")
+    if reachable:
+        print(f"Model pulled  : {installed}")
+    elif err:
+        print(f"Detail        : {err}")
+
+
+def _print_workflow_result(result: WorkflowResult) -> None:
+    print(f"[{result.status.upper()}] (workflow) {result.summary}")
+    for line in result.steps_log:
+        print(line)
+    if result.draft_text:
+        print("\n--- Email Draft (Review before clicking Send) ---")
+        print(result.draft_text)
+        print("-------------------------------------------------")
+    print(f"  Timing : total={result.total_ms:.2f}ms")
+
+
 def _print_outcome(outcome: AgentStepOutcome) -> None:
     m = outcome.metrics
     tier = outcome.tier_used.value if outcome.tier_used else "none"
@@ -143,6 +206,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "dry_run": not args.execute,
         "structured_controls_enabled": base_settings.structured_controls_enabled and not args.no_structured,
     }
+    if args.allow_cloud:
+        updates["local_only"] = False
+        updates["cloud_escalation_enabled"] = True
+    if args.cloud_model is not None:
+        updates["gemini_model"] = args.cloud_model
     if args.cdp_url is not None:
         updates["browser_cdp_url"] = args.cdp_url
     if args.browser_channel is not None:
@@ -150,12 +218,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     settings = AppSettings(**{**base_settings.model_dump(), **updates})
     configure_logging(settings.log_level)
 
-    # Fast path for one-shot Tier 1 reflex commands: zero Ollama/MSS/hotkey/Playwright/UIA overhead.
+    # Fast path for one-shot Tier 1 reflex commands: zero Ollama/MSS/hotkey/Playwright/UIA/Gemini overhead.
     if (
         args.instruction
         and not args.status
         and not args.unload
         and not args.controls
+        and not args.cloud_status
+        and not args.router_status
         and args.cdp_url is None
     ):
         if ReflexMatcher().match(args.instruction) is not None:
@@ -166,6 +236,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if outcome.status in {"executed", "dry_run"} else 1
 
     kill_switch = KillSwitch(hotkey=settings.emergency_stop_hotkey)
+    cloud_adapter = GeminiCloudAdapter(settings, kill_switch=kill_switch)
+    if args.cloud_status:
+        _print_cloud_status(cloud_adapter)
+        return 0
+    if args.router_status:
+        _print_router_status(settings)
+        return 0
     validator = ActionValidator(max_timeout_seconds=max(settings.action_timeout_seconds, 30.0))
     browser_backend = PlaywrightBrowserBackend(
         cdp_url=settings.browser_cdp_url,
@@ -226,22 +303,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             confirmation=ConsoleConfirmationProvider(),
             executor=router,
             kill_switch=kill_switch,
+            cloud_model=cloud_adapter,
+            escalation_policy=EscalationPolicy(settings),
             include_gpu_metrics=True,
+        )
+        workflow_runner = DesktopWorkflowRunner(
+            settings,
+            kill_switch=kill_switch,
+            policy=SafetyPolicyEngine(settings, kill_switch=kill_switch),
+            uia_backend=uia_backend,
+            input_driver=driver,
+            cloud_model=cloud_adapter,
         )
 
         with kill_switch:
             if args.instruction:
+                wf_res = workflow_runner.run(args.instruction)
+                if wf_res.matched:
+                    _print_workflow_result(wf_res)
+                    return 0 if wf_res.status in {"executed", "dry_run", "needs_review"} else 1
                 outcome = agent.handle_instruction(args.instruction, monitor_id=args.monitor)
                 _print_outcome(outcome)
-                return 0 if outcome.status in {"executed", "dry_run"} else 1
+                return 0 if outcome.status in {"executed", "dry_run", "answered"} else 1
 
             mode = "EXECUTE (confirmation enforced)" if args.execute else "DRY-RUN"
             ctrl_mode = "structured (Browser->UIA->Pixel)" if settings.structured_controls_enabled else "pixel-only"
+            cloud_mode = "cloud-enabled" if (settings.cloud_escalation_enabled and not settings.local_only) else "local-only"
             print(
-                f"LiveAgent Layer 2 ready [{mode}, {ctrl_mode}] | "
+                f"LiveAgent Layer 3 ready [{mode}, {ctrl_mode}, {cloud_mode}] | "
                 f"Emergency stop: {settings.emergency_stop_hotkey}"
             )
-            print("Commands: '/status', '/controls', '/unload', '/reset-stop', '/reset-failures', 'quit'")
+            print("Commands: '/status', '/cloud', '/router', '/controls', '/unload', '/reset-stop', '/reset-failures', 'quit'")
             while True:
                 try:
                     raw = input("\nliveagent> ").strip()
@@ -254,6 +346,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     break
                 if raw == "/status":
                     _print_status(settings, vision)
+                    continue
+                if raw == "/cloud":
+                    _print_cloud_status(cloud_adapter)
+                    continue
+                if raw == "/router":
+                    _print_router_status(settings)
                     continue
                 if raw == "/controls":
                     _print_controls(router.discover_controls(max_elements=settings.uia_max_elements))
@@ -268,6 +366,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if raw == "/reset-failures":
                     agent.reset_failures()
                     print("Failure counter reset.")
+                    continue
+
+                wf_res = workflow_runner.run(raw)
+                if wf_res.matched:
+                    _print_workflow_result(wf_res)
                     continue
 
                 outcome = agent.handle_instruction(raw, monitor_id=args.monitor)

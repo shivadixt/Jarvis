@@ -16,9 +16,10 @@ Simple commands like *"open a new tab"* execute in under a millisecond using det
 |---|---|---|
 | **Layer 1** | Offline Foundation (Zero-AI reflex, shared Action schema, in-memory MSS capture, local Ollama VLM, safety policy, dry-run, confirmation, kill switch, Win32 `SendInput`) | **Complete** |
 | **Layer 2** | Structured Controls (Playwright browser automation, Windows UI Automation / `pywinauto`, unified `Browser → UIA → Pixel` router) | **Complete** |
-| **Layer 3** | Optional Cloud Escalation (Gemini adapter, escalation policy, Local-Only controls) | Planned |
-| **Layer 4** | Dedicated Local Decision Router (Ollama `/v1/systemone`, only if justified by benchmarks) | Planned |
-| **Layer 5** | Voice Interface (push-to-talk, local Whisper STT, reflex bypass) | Planned |
+| **Layer 3** | Optional Cloud Escalation (Gemini Free-Tier-minimal adapter, escalation policy, daily cap, Local-Only default, local fallback) | **Complete** |
+| **Workflows** | Multi-step desktop workflows (allowlisted app/site launcher, Notepad write, Camera photo capture, pre-filled Gmail Compose draft) | **Complete** |
+| **Layer 4** | Dedicated Local Decision Router (Ollama `/v1/systemone`, `d1-omni`, hard rule priority; **disabled by default** per RTX 4050 benchmarks) | **Complete** |
+| **Layer 5** | Voice Interface (push-to-talk, local Whisper STT, reflex bypass, offline SAPI5 TTS) | Next |
 
 ---
 
@@ -75,7 +76,10 @@ Tier 3: Local Ollama VLM                 │
   - **Safe Fallback:** `UnifiedBackendRouter` never retries after a side-effecting dispatch (`executed=True`) and refuses blind pixel typing when a targeted control was not found.
 - **In-Memory Screen Capture (`liveagent.vision.capture`):** Built on `mss.MSS()` with Windows Per-Monitor V2 DPI awareness and per-monitor DPI querying. Keeps PNGs strictly in memory (`ScreenFrame.__repr__` hides raw bytes so image data cannot leak into logs) and downscales via Pillow only when exceeding `max_screenshot_dimension`.
 - **Local Ollama Vision Adapter (`liveagent.vision.ollama_adapter`):** Calls local `POST /api/chat` with `stream: false`, `keep_alive: "5m"`, `num_ctx: 4096`, `num_predict: 256`, flat JSON Schema (`additionalProperties: false`, required nullable `x`/`y`), prompt-injection isolation (`<user_request>` tags), `trust_env=False` when `local_only=True` (blocks proxy interception of local screenshots), and `unload_model()` (`keep_alive=0`).
-- **Defense-in-Depth Safety (`liveagent.safety`):**
+- **Optional Gemini Cloud Escalation (`liveagent.cloud`):** Opt-in via `--allow-cloud` (disabled by default; `local_only=True`). Targets `gemini-3-flash-preview` (with `gemini-4-hydrogen` option, `thinking_level=LOW`), compresses images to `768px`, converts `0..999` coordinates into `0..1000`, enforces a daily request cap (`gemini_daily_limit=20`), retries conservatively on rate limits, never logs/prints `GEMINI_API_KEY`, and falls back locally on errors/offline.
+- **Multi-Step Desktop Workflows (`liveagent.core.workflow`, `liveagent.actions.app_launcher`):** Allowlisted app/URI/site launcher (no `shell=True`) supporting phrases like *"open notepad and write ..."*, *"open camera and take a picture"* (UIA `"Take photo"` then `Space` fallback), *"open youtube"*, and *"write an email ..."* (single text-only Gemini draft opened in pre-filled Gmail Compose in your existing Chrome — **always stops before Send**).
+- **Policy-Gated Local Decision Router (`liveagent.router`):** Opt-in client for Ollama's non-streaming `POST /v1/systemone` API (`ChoiceQuestion`, `NoulQuestion`, `ScoreQuestion`, 64 KiB cap, loopback-enforced). Hard rules (kill switch, reflex bypass, repeated local failures, escalation rules, `SafetyPolicyEngine`, `exec_success=False`) always override model scores. Disabled by default (`decision_router_enabled=False`) because live RTX 4050 benchmarking showed `d1-omni` misses multi-app/email escalation and competes with `qwen3-vl:2b-instruct` for 6 GB VRAM.
+- **Safety & Privacy (`liveagent.safety`):**
   - **Dry-run by default** (pass `--execute` to act).
   - **Independent policy checks** scan `user_instruction`, `target_description`, `text`, `reasoning`, **and** `StructuredTarget` fields for destructive actions (file deletion, emails/messages, payments, form submissions, sensitive data, dangerous hotkeys, typed shell commands like `del`/`rm`/`cmd /c`, `win+l`). Model flags cannot downgrade or bypass confirmation.
   - **Strict confirmation:** Destructive actions require typing `confirm` (not just `y`). `EOFError`/`KeyboardInterrupt` fails closed.
@@ -102,10 +106,17 @@ Tier 3: Local Ollama VLM                 │
 │   │   ├── coordinates.py     # 0..1000 <-> physical pixel & DPI math
 │   │   ├── validator.py       # Independent ActionValidator gate
 │   │   ├── win32_input.py     # ctypes SendInput driver (multi-monitor, DPI-aware)
+│   │   ├── app_launcher.py    # Allowlisted Windows app/site launcher & Gmail URL builder
 │   │   ├── executor.py        # Pixel fallback ActionExecutor
 │   │   └── router.py          # UnifiedBackendRouter (Browser -> UIA -> Pixel)
 │   ├── reflex/
 │   │   └── matcher.py         # Zero-AI deterministic rule matcher
+│   ├── router/
+│   │   ├── systemone_client.py # Loopback Ollama /v1/systemone client (d1-omni)
+│   │   └── decision_router.py  # Policy-gated LocalDecisionRouter (disabled by default)
+│   ├── cloud/
+│   │   ├── escalation.py      # Deterministic cloud escalation policy
+│   │   └── gemini_adapter.py  # Opt-in Gemini Free-Tier-minimal adapter
 │   ├── browser/
 │   │   ├── locator.py         # Safe Playwright locator resolver & ARIA parser
 │   │   └── playwright_backend.py
@@ -120,6 +131,7 @@ Tier 3: Local Ollama VLM                 │
 │   │   └── kill_switch.py     # Global Win32 hotkey KillSwitch
 │   └── core/
 │       ├── agent.py           # DesktopAgent pipeline orchestrator
+│       ├── workflow.py        # Multi-step desktop workflow runner
 │       └── telemetry.py       # RAM (GetProcessMemoryInfo) & VRAM (nvidia-smi)
 └── tests/
     ├── test_config.py
@@ -131,6 +143,9 @@ Tier 3: Local Ollama VLM                 │
     ├── test_browser.py
     ├── test_uia.py
     ├── test_router.py
+    ├── test_cloud.py
+    ├── test_workflow.py
+    ├── test_decision_router.py
     └── test_agent.py
 ```
 
@@ -185,7 +200,21 @@ All commands default to **dry-run (safe preview)** mode unless `--execute` is pa
 ```powershell
 .\.venv\Scripts\liveagent.exe --status
 .\.venv\Scripts\liveagent.exe --controls
+.\.venv\Scripts\liveagent.exe --cloud-status
+.\.venv\Scripts\liveagent.exe --router-status
 ```
+
+### Multi-Step Desktop Workflows & Optional Gemini Cloud
+```powershell
+# Safe local workflows (dry-run by default; add --execute to run)
+.\.venv\Scripts\liveagent.exe --execute "open notepad and write hello world"
+.\.venv\Scripts\liveagent.exe --execute "open camera and take a picture"
+
+# Optional Gemini cloud escalation (requires GEMINI_API_KEY env var)
+$env:GEMINI_API_KEY = "YOUR_KEY_HERE"
+.\.venv\Scripts\liveagent.exe --allow-cloud --execute "write an email to my professor to reschedule tomorrow's lab"
+```
+Email workflows open a pre-filled Gmail Compose tab in your existing Chrome and **always stop before sending**.
 
 ### Zero-AI Reflex Commands (works with Ollama stopped)
 ```powershell
@@ -222,7 +251,7 @@ Start-Process "C:\Program Files\Google\Chrome\Application\chrome.exe" `
 ```powershell
 .\.venv\Scripts\liveagent.exe
 ```
-Inside the REPL: `/status`, `/controls`, `/unload`, `/reset-stop`, `/reset-failures`, `quit`.  
+Inside the REPL: `/status`, `/controls`, `/cloud`, `/router`, `/unload`, `/reset-stop`, `/reset-failures`, `quit`.  
 Press **`Ctrl+Alt+Backspace`** anytime to trigger the global emergency stop.
 
 ---
@@ -250,6 +279,18 @@ Override defaults via environment variables (no source edits required):
 | `LIVEAGENT_BROWSER_CHANNEL` | `chrome` | `chrome`, `msedge`, or `chromium` |
 | `LIVEAGENT_UIA_BACKEND` | `uia` | `uia` or `win32` |
 | `LIVEAGENT_UIA_MAX_ELEMENTS` | `100` | Max controls returned by UIA discovery |
+| `LIVEAGENT_CLOUD_ESCALATION_ENABLED` | `false` | Opt in to Gemini cloud escalation |
+| `LIVEAGENT_GEMINI_MODEL` | `gemini-3-flash-preview` | Default Free-Tier-minimal Gemini model |
+| `LIVEAGENT_GEMINI_HEAVY_MODEL` | `gemini-4-hydrogen` | Heavy escalation Gemini model |
+| `LIVEAGENT_GEMINI_TIMEOUT_SECONDS` | `20.0` | Timeout for Gemini API calls |
+| `LIVEAGENT_GEMINI_MAX_RETRIES` | `1` | Conservative retry count on rate limits |
+| `LIVEAGENT_GEMINI_THINKING_LEVEL` | `LOW` | `LOW`, `MEDIUM`, or `HIGH` |
+| `LIVEAGENT_GEMINI_DAILY_LIMIT` | `20` | Hard daily Gemini request cap |
+| `LIVEAGENT_GEMINI_MAX_IMAGE_DIMENSION` | `768` | Max screenshot width/height sent to Gemini |
+| `LIVEAGENT_DECISION_ROUTER_ENABLED` | `false` | Opt in to `/v1/systemone` decision router |
+| `LIVEAGENT_DECISION_ROUTER_MODEL` | `d1-omni` | Local Ollama System One model tag |
+| `LIVEAGENT_DECISION_ROUTER_CONFIDENCE_THRESHOLD` | `0.70` | Below this, forces `clarify` |
+| `LIVEAGENT_DECISION_ROUTER_TIMEOUT_SECONDS` | `10.0` | Timeout for `/v1/systemone` requests |
 
 ---
 
@@ -265,6 +306,12 @@ Observed on Windows 11, Intel Core i5-13500HX, 16 GB RAM, NVIDIA RTX 4050 Laptop
   - GPU VRAM: `~1.0 GB` idle → `~3.95 GB` resident → `~1.0 GB` after `--unload`
 - **Windows UIA control discovery (`--controls`):** `~382–592 ms` for 19–24 desktop/terminal controls
 - **Playwright CDP tab open (`--cdp-url ... --execute "open a new tab"`):** `~1.0 s` cold attach + new tab
+- **Local Decision Router (`d1-omni`, `849 MB` on disk, `100% GPU`, `CONTEXT 16384`):**
+  - First-ever cold load: `~38.7 s` (`~5.6 s` reload after page-cache warm)
+  - Warm `/v1/systemone` inference: `12.7–20.6 ms` (`17.8 ms` avg across 4 test prompts)
+  - GPU VRAM: `1678 MiB` idle → `4295 MiB` resident (`+2.6 GB`, `2.2 GB` in `ollama ps`) → `1636 MiB` after unload
+  - Routing verdict: **Keep disabled by default** on 6 GB VRAM — combined with `qwen3-vl:2b-instruct` (`~2.9 GB` delta) it exceeds `6141 MiB`, and `d1-omni` routed both *"delete all files..."* (`conf=0.72`, `noul=0.67`) and *"find my assignment ... and email my professor"* (`conf=0.93`, `noul=0.026`) to `local_vlm`.
+- **Optional Gemini (`gemini-3-flash-preview`, `thinking=LOW`, text-only):** `~3.3 s` API / `~4.4 s` total, `~63.4 MiB` RAM
 
 ---
 
@@ -274,7 +321,7 @@ Observed on Windows 11, Intel Core i5-13500HX, 16 GB RAM, NVIDIA RTX 4050 Laptop
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-Tests cover configuration validation, coordinate/DPI math, reflex isolation (verified in a fresh subprocess), in-memory MSS capture and error handling, safety policy and destructive-action gates, kill switch startup/shutdown, mocked Ollama API/error/injection paths, Playwright (both mocked and live headless Chrome with in-memory HTML), Windows UIA (`pywinauto` escaping + live discovery), and `UnifiedBackendRouter` fallback rules.
+Tests cover configuration validation, coordinate/DPI math, reflex isolation (verified in a fresh subprocess), in-memory MSS capture and error handling, safety policy and destructive-action gates, kill switch startup/shutdown, mocked Ollama API/error/injection paths, Playwright (both mocked and live headless Chrome with in-memory HTML), Windows UIA (`pywinauto` escaping + live discovery), `UnifiedBackendRouter` fallback rules, Gemini escalation/quota/privacy/retry paths, multi-step desktop workflows (Notepad, Camera, Gmail draft without Send), and `/v1/systemone` + `LocalDecisionRouter` policy overrides.
 
 ---
 

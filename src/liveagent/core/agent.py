@@ -9,6 +9,8 @@ from typing import Literal
 
 from liveagent.actions.schema import Action, SourceTier
 from liveagent.actions.validator import ActionValidationError, ActionValidator
+from liveagent.cloud.escalation import EscalationPolicy
+from liveagent.cloud.gemini_adapter import GeminiCloudAdapter, GeminiError
 from liveagent.config import AppSettings
 from liveagent.core.telemetry import RuntimeMetrics, get_gpu_memory_mb, get_process_memory_mb
 from liveagent.interfaces.backend import (
@@ -29,7 +31,7 @@ from liveagent.vision.ollama_adapter import OllamaError
 
 logger = logging.getLogger(__name__)
 
-AgentStatus = Literal["executed", "dry_run", "denied", "blocked", "error"]
+AgentStatus = Literal["executed", "dry_run", "denied", "blocked", "error", "answered"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +63,8 @@ class DesktopAgent:
         confirmation: ConfirmationProvider | None = None,
         executor: ActionBackend | None = None,
         kill_switch: KillSwitch | None = None,
+        cloud_model: GeminiCloudAdapter | None = None,
+        escalation_policy: EscalationPolicy | None = None,
         include_gpu_metrics: bool = False,
     ) -> None:
         self._settings = settings
@@ -68,6 +72,10 @@ class DesktopAgent:
         self._reflex = reflex or ReflexMatcher()
         self._capturer = capturer
         self._vision_model = vision_model
+        self._cloud_model = cloud_model
+        self._escalation_policy = escalation_policy or (
+            EscalationPolicy(settings, reflex=self._reflex) if cloud_model is not None else None
+        )
         self._validator = validator or ActionValidator(
             max_timeout_seconds=max(settings.action_timeout_seconds, 30.0)
         )
@@ -115,50 +123,116 @@ class DesktopAgent:
         frame: ScreenFrame | None = None
 
         if action is None:
-            # Visual understanding required -> capture in-memory screenshot & call local VLM
-            if self._capturer is None or self._vision_model is None:
-                return AgentStepOutcome(
-                    status="error",
-                    message=(
-                        "Command did not match a reflex rule and no local vision backend "
-                        "is configured."
-                    ),
-                    metrics=self._build_metrics(
-                        total_start=total_start,
-                        reflex_ms=reflex_ms,
-                    ),
+            # Optional Layer 3 Gemini escalation (only when allowed by privacy & escalation policy).
+            cloud_fallback_note: str | None = None
+            if self._cloud_model is not None and self._escalation_policy is not None:
+                esc = self._escalation_policy.evaluate(
+                    cleaned,
+                    consecutive_local_failures=self._policy.consecutive_failures,
                 )
+                if esc.should_escalate:
+                    if esc.include_image and self._capturer is not None:
+                        try:
+                            frame = self._capturer.capture(
+                                monitor_id=monitor_id,
+                                max_dimension=self._settings.gemini_max_image_dimension,
+                            )
+                            capture_ms = frame.capture_latency_ms
+                        except CaptureError as exc:
+                            cloud_fallback_note = f"Screenshot unavailable for cloud: {exc}"
+                            frame = None
+                    if esc.task_mode == "answer":
+                        infer_start = time.perf_counter()
+                        try:
+                            reply = self._cloud_model.answer_reasoning(
+                                cleaned,
+                                frame if esc.include_image else None,
+                                use_heavy_model=esc.use_heavy_model,
+                            )
+                            inference_ms = round((time.perf_counter() - infer_start) * 1000.0, 2)
+                            return AgentStepOutcome(
+                                status="answered",
+                                message=reply,
+                                tier_used=SourceTier.CLOUD_VLM,
+                                metrics=self._build_metrics(
+                                    total_start=total_start,
+                                    reflex_ms=reflex_ms,
+                                    capture_ms=capture_ms,
+                                    inference_ms=inference_ms,
+                                ),
+                            )
+                        except GeminiError as exc:
+                            inference_ms = round((time.perf_counter() - infer_start) * 1000.0, 2)
+                            cloud_fallback_note = str(exc)
+                            logger.warning("Gemini reasoning failed; falling back locally: %s", exc)
+                    else:
+                        infer_start = time.perf_counter()
+                        try:
+                            action = self._cloud_model.propose_action(
+                                cleaned,
+                                frame if esc.include_image else None,
+                                use_heavy_model=esc.use_heavy_model,
+                            )
+                            inference_ms = round((time.perf_counter() - infer_start) * 1000.0, 2)
+                        except GeminiError as exc:
+                            inference_ms = round((time.perf_counter() - infer_start) * 1000.0, 2)
+                            cloud_fallback_note = str(exc)
+                            logger.warning("Gemini action failed; falling back locally: %s", exc)
 
-            try:
-                frame = self._capturer.capture(
-                    monitor_id=monitor_id,
-                    max_dimension=self._settings.max_screenshot_dimension,
-                )
-                capture_ms = frame.capture_latency_ms
-            except CaptureError as exc:
-                return AgentStepOutcome(
-                    status="error",
-                    message=f"Screenshot capture failed: {exc}",
-                    metrics=self._build_metrics(total_start=total_start, reflex_ms=reflex_ms),
-                )
+            if action is None:
+                # Visual understanding required locally -> capture in-memory screenshot & call local VLM
+                if self._capturer is None or self._vision_model is None:
+                    detail = (
+                        f"Cloud fallback triggered ({cloud_fallback_note}), and "
+                        if cloud_fallback_note
+                        else ""
+                    )
+                    return AgentStepOutcome(
+                        status="error",
+                        message=(
+                            f"{detail}command did not match a reflex rule and no local vision backend "
+                            "is configured."
+                        ),
+                        metrics=self._build_metrics(
+                            total_start=total_start,
+                            reflex_ms=reflex_ms,
+                            capture_ms=capture_ms,
+                            inference_ms=inference_ms,
+                        ),
+                    )
 
-            infer_start = time.perf_counter()
-            try:
-                action = self._vision_model.propose_action(cleaned, frame)
-                inference_ms = round((time.perf_counter() - infer_start) * 1000.0, 2)
-            except OllamaError as exc:
-                inference_ms = round((time.perf_counter() - infer_start) * 1000.0, 2)
-                return AgentStepOutcome(
-                    status="error",
-                    message=f"Local vision model failed (no cloud fallback): {exc}",
-                    tier_used=SourceTier.LOCAL_VLM,
-                    metrics=self._build_metrics(
-                        total_start=total_start,
-                        reflex_ms=reflex_ms,
-                        capture_ms=capture_ms,
-                        inference_ms=inference_ms,
-                    ),
-                )
+                if frame is None:
+                    try:
+                        frame = self._capturer.capture(
+                            monitor_id=monitor_id,
+                            max_dimension=self._settings.max_screenshot_dimension,
+                        )
+                        capture_ms = frame.capture_latency_ms
+                    except CaptureError as exc:
+                        return AgentStepOutcome(
+                            status="error",
+                            message=f"Screenshot capture failed: {exc}",
+                            metrics=self._build_metrics(total_start=total_start, reflex_ms=reflex_ms),
+                        )
+
+                infer_start = time.perf_counter()
+                try:
+                    action = self._vision_model.propose_action(cleaned, frame)
+                    inference_ms += round((time.perf_counter() - infer_start) * 1000.0, 2)
+                except OllamaError as exc:
+                    inference_ms += round((time.perf_counter() - infer_start) * 1000.0, 2)
+                    note = " (no cloud fallback)" if self._settings.local_only else ""
+                    return AgentStepOutcome(
+                        status="error",
+                        message=f"Local vision model failed{note}: {exc}",
+                        tier_used=SourceTier.LOCAL_VLM,
+                        metrics=self._build_metrics(
+                            total_start=total_start,
+                            reflex_ms=reflex_ms,
+                            capture_ms=capture_ms,
+                            inference_ms=inference_ms,
+                        ),
+                    )
 
         tier_used = action.metadata.source_tier
 
